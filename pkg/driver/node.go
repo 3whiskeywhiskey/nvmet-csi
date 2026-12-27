@@ -125,6 +125,14 @@ func NewNodeServer(driver *Driver, nodeID string, k8sClient kubernetes.Interface
 	}
 }
 
+// filesystemType returns the filesystem the capability asks for, or the default
+func filesystemType(capability *csi.VolumeCapability) string {
+	if fsType := capability.GetMount().GetFsType(); fsType != "" {
+		return fsType
+	}
+	return defaultFSType
+}
+
 // NodeStageVolume stages a volume to a staging path on the node
 // This involves:
 // 1. Connecting to the NVMe/TCP target
@@ -219,14 +227,7 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	}
 
 	// Get filesystem type from capability or use default (only for filesystem volumes)
-	fsType := defaultFSType
-	if !isBlockVolume {
-		if mnt := req.GetVolumeCapability().GetMount(); mnt != nil {
-			if mnt.FsType != "" {
-				fsType = mnt.FsType
-			}
-		}
-	}
+	fsType := filesystemType(req.GetVolumeCapability())
 
 	// Extract connection parameters from VolumeContext
 	connConfig := nvme.DefaultConnectionConfig()
@@ -306,6 +307,20 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		// NodePublishVolume will find the device by NQN and bind mount to target path
 		klog.V(2).Infof("Successfully staged block volume %s (device: %s, NQN: %s)",
 			volumeID, devicePath, nqn)
+		secLogger.LogVolumeStage(volumeID, ns.nodeID, nqn, nvmeAddress, security.OutcomeSuccess, nil, time.Since(startTime))
+		return &csi.NodeStageVolumeResponse{}, nil
+	}
+
+	// Kubelet stages again after it restarts, with pods still using the volume. Leave the mount
+	// alone then: mounting would stack a second one, and the error path below would disconnect
+	// the device from under those pods.
+	staged, err := ns.alreadyStaged(ctx, devicePath, stagingPath)
+	if err != nil {
+		secLogger.LogVolumeStage(volumeID, ns.nodeID, nqn, nvmeAddress, security.OutcomeFailure, err, time.Since(startTime))
+		return nil, status.Errorf(codes.Internal, "failed to check for an existing mount at %s: %v", stagingPath, err)
+	}
+	if staged {
+		klog.V(2).Infof("Volume %s is already staged at %s", volumeID, stagingPath)
 		secLogger.LogVolumeStage(volumeID, ns.nodeID, nqn, nvmeAddress, security.OutcomeSuccess, nil, time.Since(startTime))
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
@@ -741,10 +756,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		nqn, _ = ns.volumeIDToNQN(volumeID)
 	}
 	if nqn != "" {
-		fsType := defaultFSType
-		if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
-			fsType = mnt.FsType
-		}
+		fsType := filesystemType(req.GetVolumeCapability())
 		// Get mount options for recovery (base options, not bind options)
 		stagingMountOptions := []string{}
 		if mnt := req.GetVolumeCapability().GetMount(); mnt != nil {
@@ -784,6 +796,18 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	secLogger.LogVolumePublish(volumeID, ns.nodeID, targetPath, security.OutcomeUnknown, nil, 0)
 
 	startTime := time.Now()
+
+	// Kubelet publishes again after it restarts; do not stack another bind mount
+	published, err := ns.alreadyPublished(ctx, stagingPath, targetPath)
+	if err != nil {
+		secLogger.LogVolumePublish(volumeID, ns.nodeID, targetPath, security.OutcomeFailure, err, time.Since(startTime))
+		return nil, status.Errorf(codes.Internal, "failed to check for an existing mount at %s: %v", targetPath, err)
+	}
+	if published {
+		klog.V(2).Infof("Volume %s is already published at %s", volumeID, targetPath)
+		secLogger.LogVolumePublish(volumeID, ns.nodeID, targetPath, security.OutcomeSuccess, nil, time.Since(startTime))
+		return &csi.NodePublishVolumeResponse{}, nil
+	}
 
 	// Bind mount from staging to target
 	if err := ns.mounter.Mount(stagingPath, targetPath, "", mountOptions); err != nil {
@@ -850,15 +874,15 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		}
 	}
 
-	klog.V(2).Infof("Successfully unpublished volume %s from %s", volumeID, targetPath)
-
-	// Clean up target path after unmount
-	// For block volumes, target is a file; for filesystem volumes, target is a directory
-	// Use os.RemoveAll which handles both cases
-	if err := os.RemoveAll(targetPath); err != nil {
-		// Log but don't fail - unmount succeeded, cleanup is best-effort
-		klog.Warningf("Failed to remove target path %s: %v", targetPath, err)
+	// Remove the target, which is a file for block volumes and an empty directory for filesystem
+	// volumes. Never recursively: if the volume were still mounted here, that would delete its
+	// data. os.Remove fails on a mount point and on a directory with anything in it.
+	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
+		secLogger.LogVolumeUnpublish(volumeID, ns.nodeID, targetPath, security.OutcomeFailure, err, time.Since(startTime))
+		return nil, status.Errorf(codes.Internal, "failed to remove target path after unmount: %v", err)
 	}
+
+	klog.V(2).Infof("Successfully unpublished volume %s from %s", volumeID, targetPath)
 
 	// Log volume unpublish success
 	secLogger.LogVolumeUnpublish(volumeID, ns.nodeID, targetPath, security.OutcomeSuccess, nil, time.Since(startTime))

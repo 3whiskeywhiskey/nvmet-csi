@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moby/sys/mountinfo"
 	"k8s.io/klog/v2"
 )
 
@@ -72,7 +73,8 @@ type Mounter interface {
 	// Mount mounts source to target with the given fsType and options
 	Mount(source, target, fsType string, options []string) error
 
-	// Unmount unmounts the target
+	// Unmount unmounts the target, every layer of it if several mounts are stacked there. When it
+	// returns nil, nothing is mounted at target.
 	Unmount(target string) error
 
 	// IsLikelyMountPoint checks if a path is a mount point
@@ -127,12 +129,14 @@ type DeviceStats struct {
 // mounter implements Mounter interface using system commands
 type mounter struct {
 	execCommand func(name string, args ...string) *exec.Cmd
+	listMounts  func(ctx context.Context) ([]*mountinfo.Info, error)
 }
 
 // NewMounter creates a new filesystem mounter
 func NewMounter() Mounter {
 	return &mounter{
 		execCommand: exec.Command,
+		listMounts:  GetMountsWithTimeout,
 	}
 }
 
@@ -310,54 +314,85 @@ func (m *mounter) Mount(source, target, fsType string, options []string) error {
 	return nil
 }
 
-// Unmount unmounts the target path
+// Unmount unmounts every mount at the target path
 func (m *mounter) Unmount(target string) error {
 	klog.V(4).Infof("Unmounting %s", target)
+	return m.unmountAll(target)
+}
 
-	// Check if it's actually mounted
-	mounted, err := m.IsLikelyMountPoint(target)
+// unmountAll runs umount on target until the mount table shows nothing mounted there. One umount
+// takes off only the uppermost of several stacked mounts.
+func (m *mounter) unmountAll(target string, flags ...string) error {
+	layers, err := m.countMounts(target)
 	if err != nil {
 		return fmt.Errorf("failed to check if mounted: %w", err)
 	}
-
-	if !mounted {
+	if layers == 0 {
 		klog.V(2).Infof("Path %s is not mounted, nothing to unmount", target)
 		return nil
 	}
-
-	// Execute umount command
-	cmd := m.execCommand("umount", target)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("umount failed: %w, output: %s", err, string(output))
+	if layers > 1 {
+		klog.Warningf("%s has %d mounts stacked on it, unmounting all of them", target, layers)
 	}
 
-	klog.V(4).Infof("umount output: %s", string(output))
+	for layers > 0 {
+		cmd := m.execCommand("umount", append(append([]string{}, flags...), target)...)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("umount failed: %w, output: %s", err, string(output))
+		}
+		left, err := m.countMounts(target)
+		if err != nil {
+			return fmt.Errorf("failed to check if still mounted: %w", err)
+		}
+		if left >= layers {
+			return fmt.Errorf("umount of %s succeeded but %d mount(s) remain (had %d)", target, left, layers)
+		}
+		layers = left
+	}
+
 	klog.V(2).Infof("Unmounted %s", target)
 	return nil
 }
 
+// ResolveMountPath returns path as the mount table shows it, with symlinks in its parent resolved.
+// It does not touch the filesystem at path itself, which may be dead.
+func ResolveMountPath(path string) (string, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if os.IsNotExist(err) {
+		return filepath.Clean(path), nil // nothing can be mounted there
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", filepath.Dir(path), err)
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
+}
+
+// countMounts returns how many mounts are stacked at path. An error means it could not
+// tell, which callers must not take for "not mounted".
+func (m *mounter) countMounts(path string) (int, error) {
+	resolved, err := ResolveMountPath(path)
+	if err != nil {
+		return 0, err
+	}
+
+	mounts, err := m.listMounts(context.Background())
+	if err != nil {
+		return 0, fmt.Errorf("read mount table: %w", err)
+	}
+	count := 0
+	for _, info := range mounts {
+		if info.Mountpoint == resolved {
+			count++
+		}
+	}
+	return count, nil
+}
+
 // IsLikelyMountPoint checks if a path is a mount point
 func (m *mounter) IsLikelyMountPoint(path string) (bool, error) {
-	// Check if path exists
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return false, nil
-	}
-
-	// Use findmnt to check if path is a mount point
-	cmd := m.execCommand("findmnt", "-o", "TARGET", "-n", "-M", path)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		// findmnt returns non-zero if not a mount point
-		if strings.Contains(string(output), "not found") {
-			return false, nil
-		}
-		klog.V(5).Infof("findmnt failed: %v, output: %s", err, string(output))
-		return false, nil
-	}
-
-	// If findmnt succeeded and returned output, it's a mount point
-	return len(output) > 0, nil
+	count, err := m.countMounts(path)
+	return count > 0, err
 }
 
 // Format formats a device with the specified filesystem type
@@ -660,8 +695,7 @@ func (m *mounter) ForceUnmount(target string, timeout time.Duration) error {
 			mounted, err := m.IsLikelyMountPoint(target)
 			if err != nil {
 				klog.V(4).Infof("ForceUnmount: error checking if mounted: %v", err)
-			}
-			if !mounted {
+			} else if !mounted {
 				klog.V(2).Infof("ForceUnmount: mount cleared for %s", target)
 				return nil
 			}
@@ -691,13 +725,10 @@ escalate:
 
 	// Execute lazy unmount (umount -l)
 	klog.Warningf("ForceUnmount: escalating to lazy unmount for %s", target)
-	cmd := m.execCommand("umount", "-l", target)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("lazy unmount failed for %s: %w, output: %s", target, err, string(output))
+	if err := m.unmountAll(target, "-l"); err != nil {
+		return fmt.Errorf("lazy unmount failed for %s: %w", target, err)
 	}
 
-	klog.V(4).Infof("ForceUnmount: lazy unmount output: %s", string(output))
 	klog.Warningf("ForceUnmount: lazy unmount succeeded for %s", target)
 	return nil
 }

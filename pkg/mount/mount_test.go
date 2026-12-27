@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // mockExecCommand creates a mock exec.Cmd for testing
@@ -103,113 +102,6 @@ func TestMount(t *testing.T) {
 			}
 			if !tt.expectError && err != nil {
 				t.Errorf("Unexpected error: %v", err)
-			}
-		})
-	}
-}
-
-func TestUnmount(t *testing.T) {
-	tests := []struct {
-		name         string
-		target       string
-		isMountPoint bool
-		expectError  bool
-	}{
-		{
-			name:         "unmount mounted path",
-			target:       "/mnt/test",
-			isMountPoint: true,
-			expectError:  false,
-		},
-		{
-			name:         "unmount not mounted path",
-			target:       "/mnt/test",
-			isMountPoint: false,
-			expectError:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Mock findmnt output based on mount status
-			findmntOutput := ""
-			if tt.isMountPoint {
-				findmntOutput = tt.target
-			}
-
-			m := &mounter{
-				execCommand: mockExecCommand(findmntOutput, "", 0),
-			}
-
-			err := m.Unmount(tt.target)
-			if tt.expectError && err == nil {
-				t.Error("Expected error but got nil")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-		})
-	}
-}
-
-func TestIsLikelyMountPoint(t *testing.T) {
-	tests := []struct {
-		name            string
-		createPath      bool
-		findmntOutput   string
-		findmntExitCode int
-		expectedResult  bool
-		expectError     bool
-	}{
-		{
-			name:            "is mount point",
-			createPath:      true,
-			findmntOutput:   "/mnt/test\n", // findmnt returns path with newline
-			findmntExitCode: 0,
-			expectedResult:  true,
-			expectError:     false,
-		},
-		{
-			name:            "not mount point",
-			createPath:      true,
-			findmntOutput:   "",
-			findmntExitCode: 1,
-			expectedResult:  false,
-			expectError:     false,
-		},
-		{
-			name:            "path does not exist",
-			createPath:      false,
-			findmntOutput:   "",
-			findmntExitCode: 0,
-			expectedResult:  false,
-			expectError:     false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create a temporary path for testing
-			var testPath string
-			if tt.createPath {
-				testPath = t.TempDir()
-			} else {
-				testPath = "/nonexistent-path-for-testing"
-			}
-
-			m := &mounter{
-				execCommand: mockExecCommand(tt.findmntOutput, "", tt.findmntExitCode),
-			}
-
-			result, err := m.IsLikelyMountPoint(testPath)
-			if tt.expectError && err == nil {
-				t.Error("Expected error but got nil")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-			if result != tt.expectedResult {
-				t.Errorf("Expected result %v, got %v", tt.expectedResult, result)
 			}
 		})
 	}
@@ -776,24 +668,6 @@ func TestMakeFile(t *testing.T) {
 	}
 }
 
-// mockMultiExecCommand returns different results for sequential calls
-// This is needed to mock complex operations like ForceUnmount that make multiple exec calls
-func mockMultiExecCommand(results []struct {
-	stdout, stderr string
-	exitCode       int
-}) func(string, ...string) *exec.Cmd {
-	callCount := 0
-	return func(command string, args ...string) *exec.Cmd {
-		if callCount >= len(results) {
-			// Repeat last result if we run out
-			callCount = len(results) - 1
-		}
-		r := results[callCount]
-		callCount++
-		return mockExecCommand(r.stdout, r.stderr, r.exitCode)(command, args...)
-	}
-}
-
 func TestIsMountInUse(t *testing.T) {
 	// IsMountInUse requires /proc filesystem (Linux-specific)
 	if runtime.GOOS != "linux" {
@@ -840,98 +714,6 @@ func TestIsMountInUse(t *testing.T) {
 			}
 			if len(pids) != tt.expectPIDsLen {
 				t.Errorf("Expected %d PIDs, got %d: %v", tt.expectPIDsLen, len(pids), pids)
-			}
-		})
-	}
-}
-
-func TestForceUnmount(t *testing.T) {
-	tests := []struct {
-		name        string
-		target      string
-		setupTarget bool
-		mockResults []struct {
-			stdout, stderr string
-			exitCode       int
-		}
-		expectError bool
-		errContains string
-	}{
-		{
-			name:        "normal unmount succeeds immediately",
-			target:      "/mnt/test",
-			setupTarget: true,
-			mockResults: []struct {
-				stdout, stderr string
-				exitCode       int
-			}{
-				// findmnt check - is mounted
-				{stdout: "/mnt/test\n", stderr: "", exitCode: 0},
-				// umount succeeds
-				{stdout: "", stderr: "", exitCode: 0},
-			},
-			expectError: false,
-		},
-		{
-			name:        "target not mounted - succeeds idempotently",
-			target:      "/mnt/test",
-			setupTarget: true,
-			mockResults: []struct {
-				stdout, stderr string
-				exitCode       int
-			}{
-				// findmnt check - not mounted
-				{stdout: "", stderr: "", exitCode: 1},
-			},
-			expectError: false,
-		},
-		{
-			name:        "unmount fails then lazy unmount succeeds",
-			target:      "/mnt/test",
-			setupTarget: true,
-			mockResults: []struct {
-				stdout, stderr string
-				exitCode       int
-			}{
-				// First unmount attempt: findmnt check - is mounted
-				{stdout: "/mnt/test\n", stderr: "", exitCode: 0},
-				// umount fails (device busy)
-				{stdout: "", stderr: "target is busy", exitCode: 1},
-				// Poll check: findmnt - still mounted
-				{stdout: "/mnt/test\n", stderr: "", exitCode: 0},
-				// After timeout, no fuser output (not in use - note: IsMountInUse doesn't use fuser in real impl)
-				// Lazy unmount succeeds
-				{stdout: "", stderr: "", exitCode: 0},
-			},
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var target string
-			if tt.setupTarget {
-				target = t.TempDir()
-			} else {
-				target = tt.target
-			}
-
-			m := &mounter{
-				execCommand: mockMultiExecCommand(tt.mockResults),
-			}
-
-			err := m.ForceUnmount(target, 100*time.Millisecond)
-
-			if tt.expectError && err == nil {
-				t.Error("Expected error but got nil")
-			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-			if tt.expectError && err != nil && tt.errContains != "" {
-				if !strings.Contains(err.Error(), tt.errContains) {
-					t.Errorf("Expected error to contain %q, got: %v", tt.errContains, err)
-				}
 			}
 		})
 	}

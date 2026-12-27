@@ -33,6 +33,9 @@ jobs:
       - name: Run integration tests
         run: make test-integration
 
+      - name: Run real mount tests
+        run: make test-mounts
+
       - name: Upload coverage
         uses: codecov/codecov-action@v4
         if: always()
