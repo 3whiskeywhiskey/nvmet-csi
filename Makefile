@@ -62,6 +62,7 @@ help:
 	@echo ""
 	@echo "Testing Commands:"
 	@echo "  make test                - Run unit tests"
+	@echo "  make test-mounts         - Run the node service on real mounts (Linux, sudo)"
 	@echo "  make test-coverage       - Run tests with coverage report"
 	@echo "  make test-integration    - Run integration tests with mock RDS"
 	@echo "  make e2e-test            - Run E2E tests"
@@ -210,6 +211,12 @@ test:
 	@go list -f '{{.ImportPath}}: {{.TestGoFiles}}' ./pkg/... | grep -v '\[\]'
 	@echo ""
 	bash -o pipefail -c 'go test -v -race -timeout 5m -json ./pkg/... 2>&1 | tee /tmp/test-output.json' || (echo "=== Test output ===" && cat /tmp/test-output.json && exit 1)
+
+# Real mounts on a loop device; Linux only, uses sudo
+.PHONY: test-mounts
+test-mounts:
+	go test -c -o /tmp/nvmet-csi-driver.test ./pkg/driver
+	sudo NVMET_CSI_REAL_MOUNTS=1 /tmp/nvmet-csi-driver.test -test.run TestRealMounts -test.v
 
 .PHONY: test-coverage
 test-coverage:
