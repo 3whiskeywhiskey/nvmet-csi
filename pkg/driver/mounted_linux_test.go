@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/sys/unix"
 
 	"gitea.whiskey.works/whiskey-works/nvmet-csi/pkg/circuitbreaker"
 	"gitea.whiskey.works/whiskey-works/nvmet-csi/pkg/mount"
@@ -112,9 +113,19 @@ func TestRealMounts(t *testing.T) {
 
 	// The stacks the driver used to leave behind: 1, 3, 7
 	if layers(target) == 1 {
+		// The driver mounted the device on the staging path again. Only the newer mount API can do
+		// that; binding a private mount of the same device stacks the same way everywhere.
+		private := t.TempDir()
+		run("mount", device, private)
+		run("mount", "--make-private", private)
+		defer func() { _ = exec.Command("umount", private).Run() }()
 		for i := 0; i < 2; i++ {
-			run("mount", device, staging)
-			run("mount", "--bind", staging, target)
+			if err := unix.Mount(private, staging, "", unix.MS_BIND, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mount(staging, target, "", unix.MS_BIND, ""); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	if s, p := layers(staging), layers(target); s != 7 || p != 7 {
